@@ -713,13 +713,16 @@ async function workFingerprint(root) {
   const staged = await git(root, ["diff", "--binary", "--cached", "--", ...exclude]);
   const status = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...exclude]);
   const untracked = (await git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...exclude])).split("\0").filter(Boolean);
-  const hash2 = createHash("sha256").update(JSON.stringify({ head, branch, diff, staged, status }));
+  const hash2 = createHash("sha256").update("workgraph-analysis-fingerprint-v2\0").update(JSON.stringify({ head, branch, diff, staged, status }));
   for (const name of untracked.sort()) {
     const file = path4.join(root, name), info = await lstat3(file);
-    hash2.update(name);
     if (info.isFile()) {
-      for await (const chunk of createReadStream(file)) hash2.update(chunk);
-    } else hash2.update(String(info.mtimeMs));
+      const content = createHash("sha256");
+      for await (const chunk of createReadStream(file)) content.update(chunk);
+      hash2.update(JSON.stringify([name, "file", content.digest("hex")]));
+    } else {
+      hash2.update(JSON.stringify([name, "metadata", info.mtimeMs]));
+    }
   }
   return { head, branch, fingerprint: hash2.digest("hex") };
 }

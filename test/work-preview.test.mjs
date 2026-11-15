@@ -177,3 +177,56 @@ test('matching preview still rejects a stale context without replacing the last 
   await assert.rejects(runCli(saveArgs(f)), /仓库或工作记录已变化/);
   assert.deepEqual(await readFile(filename), before);
 });
+
+test('CLI save rejects colliding old fingerprints and content moved between untracked files', async () => {
+  const f = await fixture();
+  await mkdir(f.root);
+  await git(f.root, ['init', '-b', 'main']);
+  await saveWorkMap(f.root, await prepareWorkMap(f.root), { version: 1, works: [work('WG-A')] });
+  const filename = path.join(f.root, '.workgraph/state.json');
+  const before = await readFile(filename);
+  const firstName = 'a.bin', secondName = '后.bin';
+  const first = path.join(f.root, firstName), second = path.join(f.root, secondName);
+  const prefix = Buffer.from([0x00, 0xff]), suffix = Buffer.from([0x80, 0x01]);
+  const boundary = Buffer.from(secondName);
+  await writeFile(first, Buffer.concat([prefix, boundary]));
+  await writeFile(second, suffix);
+
+  const invoke = async args => (await exec(process.execPath, [cli, ...args])).stdout;
+  const collect = async () => JSON.parse(await invoke(['context', '--repo', f.root])).contextPath;
+  const preview = async () => writeFile(f.receipt, await invoke(previewArgs(f)));
+  const rejectSave = async () => {
+    await assert.rejects(invoke(saveArgs(f)), error =>
+      error.code === 1 && /仓库或工作记录已变化/.test(error.stderr));
+    assert.deepEqual(await readFile(filename), before);
+  };
+  await writeFile(f.input, JSON.stringify({ version: 1, works: [work('WG-A', [], { next: '更新后生成' })] }));
+  const collected = await collect();
+  const fresh = JSON.parse(await readFile(collected, 'utf8'));
+  const { head, branch } = fresh.baseline;
+  const exclude = ['.', ':(exclude).workgraph', ':(exclude).workgraph.json'];
+  const status = await git(f.root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...exclude]);
+  // Reproduce the shipped legacy algorithm for this fixture: no tracked diff,
+  // and no framing between the first content and second filename.
+  const legacy = payloads => {
+    const digest = createHash('sha256').update(JSON.stringify({head, branch, diff: '', staged: '', status}));
+    for (const [name, bytes] of payloads) digest.update(name).update(bytes);
+    return digest.digest('hex');
+  };
+  const oldFingerprint = legacy([[firstName, Buffer.concat([prefix, boundary])], [secondName, suffix]]);
+  assert.equal(oldFingerprint, legacy([[firstName, prefix], [secondName, Buffer.concat([boundary, suffix])]]));
+  await writeFile(f.context, JSON.stringify({ ...fresh, baseline: { ...fresh.baseline, fingerprint: oldFingerprint } }));
+  await preview();
+  await rejectSave();
+
+  f.context = collected;
+  await preview();
+  await writeFile(first, prefix);
+  await writeFile(second, Buffer.concat([boundary, suffix]));
+  await rejectSave();
+
+  f.context = await collect();
+  await preview();
+  assert.equal(JSON.parse(await invoke(saveArgs(f))).state, 'saved');
+  assert.equal(JSON.parse(await readFile(filename, 'utf8')).works[0].next, '更新后生成');
+});
