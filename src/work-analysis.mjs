@@ -51,13 +51,21 @@ export async function workFingerprint(root) {
   const staged = await git(root, ['diff', '--binary', '--cached', '--', ...exclude]);
   const status = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...exclude]);
   const untracked = (await git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...exclude])).split('\0').filter(Boolean);
-  const hash = createHash('sha256').update(JSON.stringify({head, branch, diff, staged, status}));
+  const hash = createHash('sha256')
+    .update('workgraph-analysis-fingerprint-v2\0')
+    .update(JSON.stringify({head, branch, diff, staged, status}));
   for (const name of untracked.sort()) {
     const file = path.join(root, name), info = await lstat(file);
-    hash.update(name);
-    // Symlinks are observed, never followed outside the repository.
-    if(info.isFile()) { for await(const chunk of createReadStream(file)) hash.update(chunk); }
-    else hash.update(String(info.mtimeMs));
+    // Frame each path and its payload so bytes moved between files cannot
+    // produce the same input to the fingerprint.
+    if (info.isFile()) {
+      const content = createHash('sha256');
+      for await (const chunk of createReadStream(file)) content.update(chunk);
+      hash.update(JSON.stringify([name, 'file', content.digest('hex')]));
+    } else {
+      // Nonregular entries contribute metadata from lstat.
+      hash.update(JSON.stringify([name, 'metadata', info.mtimeMs]));
+    }
   }
   return { head, branch, fingerprint: hash.digest('hex') };
 }
